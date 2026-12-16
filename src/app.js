@@ -1,6 +1,7 @@
 import {Chess,parsePGN,summarize,findExercises,analyzeMove,pov,uciMove} from './core.js';
 import {get,set} from './storage.js';
 import {Engine} from './engine.js';
+import {TrainingLine,continuation,acceptableMove,uciOf} from './training.js';
 const $=id=>document.getElementById(id);
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pct=x=>x.toFixed(1).replace('.',',')+'%';
@@ -9,7 +10,7 @@ const result=r=>({W:'Перемога',D:'Нічия',L:'Поразка'}[r]);
 const formatDate=s=>s||'—';
 const engine=new Engine();
 let games=[], analyses={}, attempts=[], username='', active=null, cursor=0, orientation='w', running=false, cancelled=false, exercise=null, trainingBoard=null, selected=null, answered=false, hintUsed=false, checking=false, page='dashboard';
-let lastAttempt=null;
+let lastAttempt=null, trainingLine=null, reviewMode=false, trainingReference=null, reviewEvaluation=null, pendingReply=false, trainingMistakes=0;
 const pieceName={p:'пішак',r:'тура',n:'кінь',b:'слон',q:'ферзь',k:'король'};
 function notice(msg,error=false){$('notice').textContent=msg;$('notice').className=error?'error':''}
 function sortedGames(){return [...games].sort((a,b)=>(b.date+b.time).localeCompare(a.date+a.time))}
@@ -62,6 +63,7 @@ function boardRender(el,fen,flip,{interactive=false,selection=null,legal=[],call
   const sq=file+rank,p=ch.get(sq),b=document.createElement(interactive?'button':'div');
   b.className='square '+((file.charCodeAt(0)-97+rank)%2===1?'dark':'light')+(selection===sq?' selected':'')+(legal.includes(sq)?' legal':'');
   b.dataset.square=sq;
+  b.style.setProperty('--wood-x',String((file.charCodeAt(0)-97)*100/7)+'%');b.style.setProperty('--wood-y',String((8-rank)*100/7)+'%');
   if(interactive){b.type='button';b.setAttribute('aria-label',sq+(p?' '+(p.color==='w'?'білий ':'чорний ')+pieceName[p.type]:''));b.onclick=()=>callback(sq)}
   if(p){const img=document.createElement('img');img.className='piece';img.src=new URL('./pieces/'+p.color+p.type.toUpperCase()+'.png',import.meta.url).href;img.alt='';img.draggable=false;img.width=256;img.height=256;b.append(img)}
   if(file===files[0]){const label=document.createElement('span');label.className='coord rank';label.textContent=rank;b.append(label)}
@@ -104,47 +106,156 @@ async function runGames(queue){
   }
   notice('Завершено аналіз '+done+' партій. Тренажер оновлено.');$('analysis-status').textContent='Готово';
  }catch(e){notice(e.message, !cancelled);$('analysis-status').textContent=cancelled?'Зупинено. Завершені партії збережені.':'Помилка аналізу'}
- finally{running=false;engine.stop();renderGames();if(page==='analysis')renderAnalysis();if(page==='dashboard')dashboard()}
+ finally{running=false;engine.stop();renderGames();if(page==='analysis')renderAnalysis();if(page==='dashboard')dashboard();if(page==='training')renderTraining()}
 }
 $('run-analysis').onclick=()=>runGames(active?[active]:[]);$('batch').onclick=()=>runGames(sortedGames().filter(g=>!analyses[g.id]).slice(0,5));$('stop-analysis').onclick=()=>{cancelled=true;engine.stop()};
 function chooseExercise(){
  const all=findExercises(games,analyses),lastBy=new Map();for(const a of attempts)lastBy.set(a.id,a);
  const order=[...all].sort((a,b)=>{const aa=lastBy.get(a.id),bb=lastBy.get(b.id);return Number(!!aa?.correct&&!aa.hint)-Number(!!bb?.correct&&!bb.hint)+(aa&&bb&&Boolean(aa.correct&&!aa.hint)===Boolean(bb.correct&&!bb.hint)?(aa.time-bb.time)/1e14:0)||b.loss-a.loss});
- const e=order.find(x=>x.id!==exercise?.id)||order[0];if(e)loadExercise(e);else{exercise=null;trainingBoard=new Chess();renderTraining()}
+ const e=order.find(x=>x.id!==exercise?.id)||order[0];if(e)loadExercise(e);else{exercise=null;reviewMode=false;trainingLine=null;trainingBoard=new Chess();renderTraining()}
 }
-function loadExercise(e){exercise=e;trainingBoard=new Chess(e.fen);selected=null;answered=false;hintUsed=false;lastAttempt=null;$('exercise-feedback').textContent='';renderTraining()}
+function loadExercise(e){
+ exercise=e;trainingLine=new TrainingLine(e.fen,+$('exercise-length').value);
+ trainingBoard=trainingLine.board;selected=null;answered=false;hintUsed=false;lastAttempt=null;
+ reviewMode=false;trainingReference=null;reviewEvaluation=null;pendingReply=false;trainingMistakes=0;
+ $('exercise-feedback').textContent='';$('engine-output').textContent='';$('training-state').textContent='';renderTraining()
+}
 function renderTraining(){
- const all=findExercises(games,analyses);$('exercise-total').textContent=all.length+' вправ із ваших партій';$('next-exercise').disabled=!all.length||checking||running;
+ const all=findExercises(games,analyses),busy=checking||running;
+ $('exercise-total').textContent=all.length+' вправ із ваших партій';
+ $('next-exercise').disabled=!all.length||busy;$('exercise-length').disabled=busy;
+ if(!exercise){trainingLine=null;trainingBoard=new Chess()}
+ else if(trainingLine)trainingBoard=trainingLine.board;
  if(!trainingBoard)trainingBoard=new Chess();
- const legal=selected?trainingBoard.moves({square:selected,verbose:true}).map(m=>m.to):[];
- boardRender($('training-board'),trainingBoard.fen(),exercise?.color||'w',{interactive:!!exercise&&!answered&&!checking&&!running,selection:selected,legal,callback:trainingClick});
- $('turn').textContent=exercise?(color(trainingBoard.turn())+' ходять'):'';
- $('exercise-title').textContent=exercise?'Знайдіть найкращий хід':'Немає вправ';
- $('exercise-info').textContent=exercise?'Партія проти '+exercise.opponent+' · хід '+(Math.floor(exercise.ply/2)+1)+'. Помилка з вашої партії.':'Спочатку запустіть аналіз хоча б однієї партії.';
- ['hint','reveal','retry'].forEach(id=>$(id).disabled=!exercise||checking||running||(id!=='retry'&&answered));
- $('attempts').innerHTML=attempts.slice(-8).reverse().map(a=>'<div class="bar-row"><span class="badge '+(a.correct?'win':'loss')+'">'+(a.correct?'Правильно':'Не знайдено')+'</span> '+esc(a.move||'Рішення відкрито')+(a.hint?' · з підказкою':'')+'</div>').join('')||'<p class="muted">Ще немає спроб</p>';
+ const canMove=!!exercise&&!busy&&!trainingBoard.isGameOver()&&(reviewMode||(!answered&&!pendingReply&&trainingBoard.turn()===exercise.color));
+ const legal=canMove&&selected?trainingBoard.moves({square:selected,verbose:true}).map(m=>m.to):[];
+ boardRender($('training-board'),trainingBoard.fen(),exercise?.color||'w',{interactive:canMove,selection:selected,legal,callback:trainingClick});
+ $('turn').textContent=exercise?(trainingBoard.isGameOver()?(trainingBoard.isCheckmate()?'Мат':'Позиція завершена: нічия'):(color(trainingBoard.turn())+' ходять')):'';
+ $('exercise-title').textContent=!exercise?'Немає вправ':reviewMode?'Вільний розбір':answered?'Вправу завершено':'Знайдіть найкращий хід';
+ $('exercise-info').textContent=exercise?'Партія проти '+exercise.opponent+' · хід '+(Math.floor(exercise.ply/2)+1)+'. '+(reviewMode?'Вивчайте варіанти на дошці.':'Ваші ходи перевіряє Stockfish; суперник відповідає автоматично.'):'Спочатку запустіть аналіз хоча б однієї партії.';
+ const goal=trainingLine?.goal||+$('exercise-length').value,done=Math.min(goal,trainingLine?.userMoves||0);
+ $('training-progress').max=goal;$('training-progress').value=done;$('training-count').textContent=done+' / '+goal+' ваших ходів';
+ $('hint').disabled=!exercise||busy||answered||reviewMode||pendingReply;
+ $('reveal').disabled=!exercise||busy||answered||reviewMode;
+ $('retry').disabled=!exercise||busy;
+ $('review').disabled=!exercise||busy||reviewMode;
+ $('review').textContent=reviewMode?'Режим розбору активний':'Розібрати з рушієм';
+ $('review-panel').hidden=!reviewMode;$('review-controls').hidden=!reviewMode;
+ if(reviewMode){
+  const cursor=trainingLine.cursor,n=trainingLine.moves.length;
+  $('training-ply').textContent=cursor+' / '+n;
+  $('training-start').disabled=$('training-prev').disabled=busy||cursor===0;
+  $('training-next').disabled=$('training-end').disabled=busy||cursor===n;
+  ['review-eval','review-play','review-line'].forEach(id=>$(id).disabled=busy||trainingBoard.isGameOver());
+ }
+ const moves=trainingLine?.moves||[];
+ $('training-line').innerHTML=moves.length?moves.map((m,i)=>'<button data-line="'+(i+1)+'" class="'+(trainingLine.cursor===i+1?'current':'')+'" '+(!reviewMode||busy?'disabled':'')+'>'+esc((m.color==='w'?'♙ ':'♟ ')+m.san)+'</button>').join(''):'<p class="muted">Зіграні ходи з’являться тут.</p>';
+ if(reviewMode)$('training-line').querySelectorAll('button').forEach(b=>b.onclick=()=>seekTraining(+b.dataset.line));
+ $('attempts').innerHTML=attempts.slice(-8).reverse().map(a=>'<div class="bar-row"><span class="badge '+(a.correct?'win':'loss')+'">'+(a.correct?'Правильно':'Не знайдено')+'</span> '+esc(a.move||'Рішення відкрито')+(a.goal?(' · '+a.completed+'/'+a.goal+' ходів'):'')+(a.hint?' · з підказкою':'')+'</div>').join('')||'<p class="muted">Ще немає спроб</p>';
 }
-async function record(correct,move){attempts.push({id:exercise.id,time:Date.now(),correct,move,hint:hintUsed});await set('attempts',attempts)}
+function trainingFeedback(message,bad=false){$('exercise-feedback').innerHTML='<div class="feedback '+(bad?'bad':'')+'">'+esc(message)+'</div>'}
+function trainingDepth(){return analyses[exercise.gameId]?.depth||11}
+function clearReviewEvaluation(){reviewEvaluation=null;$('engine-output').textContent=''}
+function seekTraining(index){if(!reviewMode||checking||running)return;trainingLine.seek(index);trainingBoard=trainingLine.board;selected=null;clearReviewEvaluation();renderTraining()}
+async function record(correct,move){
+ attempts.push({id:exercise.id,time:Date.now(),correct,move,hint:hintUsed,goal:trainingLine.goal,completed:Math.min(trainingLine.goal,trainingLine.userMoves),mistakes:trainingMistakes});await set('attempts',attempts)
+}
+async function referenceForCurrent(){
+ const fen=trainingLine.board.fen();
+ if(trainingReference?.fen===fen)return trainingReference.value;
+ const cached=trainingLine.cursor===0?analyses[exercise.gameId]?.evals?.[exercise.ply]:null;
+ const value=cached?.best?cached:await evaluatePosition(fen,trainingDepth());
+ trainingReference={fen,value};return value;
+}
+async function completeTraining(){
+ answered=true;pendingReply=false;
+ await record(true,trainingLine.moves.filter(m=>m.color===exercise.color).map(m=>m.san).join(' '));
+ trainingFeedback('Вправу виконано! '+trainingLine.userMoves+' правильних ходів'+(trainingLine.board.isGameOver()?' · позиція завершена.':'.')+' Можна продовжити у вільному розборі.');
+}
+async function opponentReply(){
+ if(trainingLine.board.isGameOver()||trainingLine.finished){await completeTraining();return}
+ pendingReply=true;$('training-state').textContent='Stockfish шукає відповідь суперника…';renderTraining();
+ const reply=await evaluatePosition(trainingLine.board.fen(),trainingDepth());
+ if(!reply.best)throw Error('Рушій не повернув хід суперника');
+ const move=trainingLine.play(reply.best,'engine');trainingBoard=trainingLine.board;trainingReference=null;pendingReply=false;
+ if(trainingLine.board.isGameOver()){await completeTraining();return}
+ trainingFeedback('Правильно! Stockfish відповідає '+move.san+'. Знайдіть наступний хід.');
+}
 async function trainingClick(sq){
- if(!exercise||answered||checking||running)return;
+ if(!exercise||checking||running||(!reviewMode&&(answered||pendingReply||trainingBoard.turn()!==exercise.color)))return;
  const p=trainingBoard.get(sq);
  if(!selected||p?.color===trainingBoard.turn()){selected=p?.color===trainingBoard.turn()?sq:null;renderTraining();return}
  const moves=trainingBoard.moves({square:selected,verbose:true}).filter(m=>m.to===sq);
  if(!moves.length){selected=null;renderTraining();return}
- let m=moves[0];if(moves.length>1){const promotion=window.prompt('Перетворення пішака: q, r, b, n','q');m=moves.find(m=>m.promotion===promotion)||moves.find(m=>m.promotion==='q')||m}
- const uci=m.from+m.to+(m.promotion||'');selected=null;checking=true;renderTraining();
+ let m=moves[0];
+ if(moves.length>1){const promotion=window.prompt('Перетворення пішака: q, r, b, n','q');if(promotion===null)return;m=moves.find(m=>m.promotion===promotion)||moves.find(m=>m.promotion==='q')||m}
+ const uci=uciOf(m);selected=null;
+ if(reviewMode){trainingLine.play(uci,'review');trainingBoard=trainingLine.board;clearReviewEvaluation();renderTraining();return}
+ checking=true;$('training-state').textContent='Stockfish перевіряє ваш хід…';renderTraining();
  try{
-  const e=exercise,ref=analyses[e.gameId],original=new Chess(e.fen),target=uciMove(original,e.best),candidate=new Chess(e.fen);uciMove(candidate,uci);
-  let correct=uci===e.best;
-  if(!correct){const evaluated=await evaluatePosition(candidate.fen(),ref.depth),refVal=pov(ref.evals[e.ply],e.fen,e.color),candidateVal=pov(evaluated,candidate.fen(),e.color);correct=refVal-candidateVal<=50}
-  if(correct){trainingBoard=candidate;answered=true}
-  $('exercise-feedback').innerHTML='<div class="feedback '+(correct?'':'bad')+'">'+(correct?'Правильно! '+esc(m.san):'Вибраний хід поступається рекомендованому. Спробуйте ще раз.')+'</div>';
-  await record(correct,m.san);lastAttempt=correct;
- }catch(err){$('exercise-feedback').textContent='Не вдалося перевірити хід: '+err.message}
- finally{checking=false;engine.stop();renderTraining()}
+  const fen=trainingLine.board.fen(),ref=await referenceForCurrent(),candidate=new Chess(fen);uciMove(candidate,uci);
+  let correct=uci===ref.best;
+  if(!correct){const evaluated=await evaluatePosition(candidate.fen(),trainingDepth());correct=acceptableMove(ref,fen,evaluated,candidate.fen(),exercise.color)}
+  if(!correct){trainingMistakes++;trainingFeedback('Хід '+m.san+' поступається рекомендованому. Спробуйте ще раз.',true);await record(false,m.san);lastAttempt=false;return}
+  trainingLine.play(uci,'user');trainingBoard=trainingLine.board;trainingReference=null;
+  if(trainingLine.finished){await completeTraining();lastAttempt=true}
+  else await opponentReply();
+ }catch(err){trainingFeedback('Не вдалося продовжити: '+err.message+(pendingReply?' · Розберіть позицію або повторіть вправу.':''),true)}
+ finally{checking=false;engine.stop();$('training-state').textContent='';renderTraining();if(page==='analysis')renderAnalysis()}
 }
-$('next-exercise').onclick=chooseExercise;$('retry').onclick=()=>loadExercise(exercise);
-$('hint').onclick=()=>{hintUsed=true;const c=new Chess(exercise.fen);const m=uciMove(c,exercise.best);$('exercise-feedback').innerHTML='<div class="feedback">Підказка: зверніть увагу на фігуру на полі '+esc(m.from)+'.</div>'};
-$('reveal').onclick=async()=>{hintUsed=true;const c=new Chess(exercise.fen),m=uciMove(c,exercise.best);trainingBoard=c;answered=true;checking=true;renderTraining();try{await record(false,m.san);$('exercise-feedback').innerHTML='<div class="feedback">Основне рішення: <strong>'+esc(m.san)+'</strong>.<br>Продовження UCI: '+esc(exercise.pv?.slice(0,6).join(' ')||'')+'</div>'}catch(e){notice('Не вдалося зберегти спробу: '+e.message,true)}finally{checking=false;renderTraining()}};
+function beginReview(){
+ if(!exercise||checking||running)return;
+ reviewMode=true;selected=null;pendingReply=false;answered=true;clearReviewEvaluation();renderTraining()
+}
+$('next-exercise').onclick=chooseExercise;
+$('retry').onclick=()=>{if(exercise)loadExercise(exercise)};
+$('exercise-length').onchange=()=>{if(exercise)loadExercise(exercise);else renderTraining()};
+$('review').onclick=beginReview;
+$('hint').onclick=async()=>{
+ if(!exercise||checking||running||answered||reviewMode)return;
+ checking=true;hintUsed=true;$('training-state').textContent='Stockfish шукає підказку…';renderTraining();
+ try{const ref=await referenceForCurrent();if(!ref.best)throw Error('Немає легальних ходів');const c=new Chess(trainingLine.board.fen()),m=uciMove(c,ref.best);trainingFeedback('Підказка: зверніть увагу на фігуру на полі '+m.from+'.')}
+ catch(e){trainingFeedback(e.message,true)}finally{checking=false;engine.stop();$('training-state').textContent='';renderTraining();if(page==='analysis')renderAnalysis()}
+};
+$('reveal').onclick=async()=>{
+ if(!exercise||checking||running||answered||reviewMode)return;
+ hintUsed=true;checking=true;$('training-state').textContent='Stockfish будує продовження…';renderTraining();
+ try{
+  const ref=await referenceForCurrent(),fen=trainingLine.board.fen(),remaining=Math.max(1,trainingLine.goal-trainingLine.userMoves);
+  const pv=continuation(fen,ref.pv?.length?ref.pv:[ref.best],remaining*2-1);
+  if(!pv.length)throw Error('Немає доступного продовження');
+  const start=trainingLine.cursor;for(const m of pv)trainingLine.play(m.uci,'solution');
+  trainingLine.seek(start);trainingBoard=trainingLine.board;answered=true;reviewMode=true;
+  await record(false,pv.map(m=>m.san).join(' '));
+  trainingFeedback('Рекомендований варіант: '+pv.map(m=>m.san).join(' ')+' · Переглядайте ходи стрілками під дошкою.');
+ }catch(e){trainingFeedback(e.message,true)}finally{checking=false;engine.stop();$('training-state').textContent='';renderTraining();if(page==='analysis')renderAnalysis()}
+};
+$('training-start').onclick=()=>seekTraining(0);$('training-prev').onclick=()=>seekTraining(trainingLine.cursor-1);
+$('training-next').onclick=()=>seekTraining(trainingLine.cursor+1);$('training-end').onclick=()=>seekTraining(trainingLine.moves.length);
+function showReviewEval(fen,ev){
+ const cp=pov(ev,fen,'w'),label=ev.type==='mate'?(cp>0?'Мат за білих':'Мат за чорних')+' ('+Math.abs(ev.value)+')':(cp>=0?'+':'')+(cp/100).toFixed(2)+' за білих';
+ const pv=continuation(fen,ev.pv?.length?ev.pv:[ev.best],8);
+ $('engine-output').innerHTML='<strong>'+esc(label)+'</strong>Глибина '+ev.depth+' · '+(pv.length?'Рекомендація: '+esc(pv.map(m=>m.san).join(' ')):'Немає ходів');
+}
+async function reviewAction(kind){
+ if(!reviewMode||checking||running||trainingLine.board.isGameOver())return;
+ checking=true;selected=null;$('training-state').textContent='Stockfish аналізує позицію…';renderTraining();
+ try{
+  const fen=trainingLine.board.fen(),ev=reviewEvaluation?.fen===fen?reviewEvaluation.value:await evaluatePosition(fen,trainingDepth());
+  reviewEvaluation={fen,value:ev};
+  if(kind==='eval')showReviewEval(fen,ev);
+  else if(kind==='play'){
+   if(!ev.best)throw Error('Немає легальних ходів');
+   const m=trainingLine.play(ev.best,'engine');trainingBoard=trainingLine.board;clearReviewEvaluation();
+   trainingFeedback('Stockfish зіграв '+m.san+'. Можна продовжити розбір.');
+  }else{
+   const line=continuation(fen,ev.pv?.length?ev.pv:[ev.best],8),cursor=trainingLine.cursor;
+   if(!line.length)throw Error('Немає продовження');
+   for(const m of line)trainingLine.play(m.uci,'engine');trainingLine.seek(cursor);trainingBoard=trainingLine.board;showReviewEval(fen,ev);
+   trainingFeedback('Варіант Stockfish додано до списку. Переглядайте його стрілками.');
+  }
+ }catch(e){trainingFeedback(e.message,true)}finally{checking=false;engine.stop();$('training-state').textContent='';renderTraining();if(page==='analysis')renderAnalysis()}
+}
+$('review-eval').onclick=()=>reviewAction('eval');$('review-play').onclick=()=>reviewAction('play');$('review-line').onclick=()=>reviewAction('line');
 window.addEventListener('resize',()=>{if(page==='dashboard')dashboard();else if(page==='analysis')renderAnalysis()});
 (async()=>{try{[games,analyses,attempts,username]=await Promise.all([get('games',[]),get('analyses',{}),get('attempts',[]),get('username','')]);$('username').value=username;dashboard();renderGames();renderAnalysis();if(page==='training')chooseExercise();else renderTraining()}catch(e){notice('Помилка локального сховища: '+e.message,true)}})();
