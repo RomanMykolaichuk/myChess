@@ -1,0 +1,10 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdir,cp} from 'node:fs/promises';
+await mkdir('src/vendor',{recursive:true});
+await cp('node_modules/chess.js/dist/esm/chess.js','src/vendor/chess.js');
+const {parsePGN,summarize,analyzeMove,findExercises,Chess,uciMove}=await import('../src/core.js');
+const pgn='[Event "Test"]\n[Site "https://lichess.org/abcdefgh"]\n[Date "2026.12.16"]\n[White "Roman111ua"]\n[Black "TestOpponent"]\n[Result "0-1"]\n[WhiteElo "1770"]\n[WhiteRatingDiff "-6"]\n\n1. f3 e5 2. g4 Qh4# 0-1';
+test('PGN parser, player matching and summary',()=>{const {games,errors}=parsePGN(pgn,'roman111ua');assert.equal(errors.length,0);assert.equal(games.length,1);assert.equal(games[0].moves.length,4);assert.equal(games[0].result,'L');assert.equal(summarize(games).rating,1764);assert.equal(parsePGN(pgn,'other').games.length,0)});
+test('centipawn loss computed from same player perspective',()=>{const g=parsePGN(pgn,'Roman111ua').games[0];const e=analyzeMove({type:'cp',value:20,best:'e2e4'},{type:'cp',value:190},g.moves[0],'w');assert.equal(e.loss,210);assert.equal(e.category,'Груба помилка');assert.equal(findExercises([g],{[g.id]:{errors:[{...e,ply:0}]}}).length,1)});
+test('promotion and board legality handed to chess.js',()=>{const c=new Chess();uciMove(c,'e2e4');assert.equal(c.turn(),'b');assert.throws(()=>uciMove(c,'e4e5'))});

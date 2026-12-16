@@ -1,0 +1,16 @@
+import {cp, mkdir, readdir, rm, writeFile, readFile} from 'node:fs/promises';
+await rm('dist',{recursive:true,force:true});
+await cp('src','dist',{recursive:true});
+await mkdir('dist/vendor',{recursive:true});
+await cp('node_modules/chess.js/dist/esm/chess.js','dist/vendor/chess.js');
+await cp('node_modules/chess.js/LICENSE','dist/vendor/chess-js-LICENSE.txt');
+const dir='node_modules/stockfish/src';
+const files=await readdir(dir);
+const js=files.find(f=>/^stockfish-17\.1-lite-single-.*\.js$/.test(f));
+if(!js) throw Error('Stockfish single-thread build not found');
+const wasm=js.replace(/\.js$/,'.wasm');
+for(const file of [js,wasm]) await cp(dir+'/'+file,'dist/vendor/'+file);
+await cp('node_modules/stockfish/Copying.txt','dist/vendor/stockfish-LICENSE.txt');
+await writeFile('dist/vendor/engine-path.js','export default '+JSON.stringify('./vendor/'+js)+';\n');
+await writeFile('dist/.nojekyll','');
+console.log('Built',js,wasm);

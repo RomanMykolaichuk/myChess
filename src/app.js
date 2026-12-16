@@ -1,0 +1,140 @@
+import {Chess,parsePGN,summarize,findExercises,analyzeMove,pov,uciMove} from './core.js';
+import {get,set} from './storage.js';
+import {Engine} from './engine.js';
+const $=id=>document.getElementById(id);
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pct=x=>x.toFixed(1).replace('.',',')+'%';
+const color=c=>c==='w'?'Білі':'Чорні';
+const result=r=>({W:'Перемога',D:'Нічия',L:'Поразка'}[r]);
+const formatDate=s=>s||'—';
+const engine=new Engine();
+let games=[], analyses={}, attempts=[], username='', active=null, cursor=0, orientation='w', running=false, cancelled=false, exercise=null, trainingBoard=null, selected=null, answered=false, hintUsed=false, checking=false, page='dashboard';
+let lastAttempt=null;
+const glyph={p:'♟',r:'♜',n:'♞',b:'♝',q:'♛',k:'♚'};
+function notice(msg,error=false){$('notice').textContent=msg;$('notice').className=error?'error':''}
+function sortedGames(){return [...games].sort((a,b)=>(b.date+b.time).localeCompare(a.date+a.time))}
+function show(which){page=which;document.querySelectorAll('.page').forEach(s=>s.hidden=s.id!==which);document.querySelectorAll('[data-page]').forEach(b=>b.classList.toggle('active',b.dataset.page===which));if(which==='dashboard')dashboard();if(which==='games')renderGames();if(which==='analysis')renderAnalysis();if(which==='training'){if(!exercise)chooseExercise();else renderTraining()}}
+document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>show(b.dataset.page));
+document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>show(b.dataset.go));
+function chart(canvas,points,{baseline=null,axis=''}={}){
+ const ctx=canvas.getContext('2d'),width=Math.max(220,canvas.clientWidth||300),h=Number(canvas.getAttribute('height'))||160,dpr=devicePixelRatio||1;
+ canvas.width=width*dpr;canvas.height=h*dpr;canvas.style.height=h+'px';ctx.scale(dpr,dpr);ctx.clearRect(0,0,width,h);ctx.font='11px system-ui';ctx.fillStyle='#667a77';
+ if(!points.length){ctx.fillText('Дані ще відсутні',12,26);return}
+ const p=points.map(Number),lo=Math.min(...p,baseline??Infinity),hi=Math.max(...p,baseline??-Infinity),min=lo===hi?lo-1:lo,max=lo===hi?hi+1:hi;
+ const x=i=>42+i*(width-54)/Math.max(1,p.length-1),y=n=>12+(max-n)*(h-33)/(max-min);
+ for(let i=0;i<4;i++){const v=min+i*(max-min)/3,yy=y(v);ctx.strokeStyle='#dce5df';ctx.beginPath();ctx.moveTo(40,yy);ctx.lineTo(width-10,yy);ctx.stroke();ctx.fillText(Math.round(v).toString(),3,yy+4)}
+ if(baseline!==null){ctx.strokeStyle='#7c8e87';ctx.setLineDash([4,3]);ctx.beginPath();ctx.moveTo(40,y(baseline));ctx.lineTo(width-10,y(baseline));ctx.stroke();ctx.setLineDash([])}
+ ctx.strokeStyle='#13836f';ctx.lineWidth=2;ctx.beginPath();p.forEach((v,i)=>i?ctx.lineTo(x(i),y(v)):ctx.moveTo(x(i),y(v)));ctx.stroke();
+ if(p.length===1){ctx.beginPath();ctx.arc(x(0),y(p[0]),3,0,Math.PI*2);ctx.fillStyle='#13836f';ctx.fill()}
+ ctx.fillStyle='#667a77';ctx.fillText(axis||'1',42,h-3);ctx.textAlign='right';ctx.fillText(String(p.length),width-10,h-3);ctx.textAlign='left';
+}
+function dashboard(){
+ const s=summarize(games),a=Object.values(analyses).length,ex=findExercises(games,analyses);
+ $('welcome').textContent=username?username+' · '+s.n+' завершених партій':'Імпортуйте партії, щоб розпочати аналіз.';
+ $('kpis').innerHTML=[['Рейтинг',s.rating??'—','Останнє значення в PGN'],['Партій',s.n,s.W+' перемог · '+s.L+' поразок'],['Очки',pct(s.score),s.D+' нічиїх'],['Проаналізовано',a,ex.length+' позицій для тренування']].map(([l,v,d])=>'<div class="kpi"><span>'+esc(l)+'</span><strong>'+esc(v)+'</strong><small>'+esc(d)+'</small></div>').join('');
+ const points=sortedGames().reverse().filter(g=>g.rating).map(g=>g.rating+(g.delta??0));chart($('rating'),points,{axis:'Партії'});
+ $('rating-note').textContent=points.length?'За імпортованими партіями; різні контролі часу можуть мати різні рейтинги.':'Імпортуйте файл PGN з рейтингами.';
+ $('colors').innerHTML=s.colors.length?s.colors.map(c=>bar(color(c.key),100*c.points/c.n,c.n+' партій')).join(''):'<p class="empty">Немає даних</p>';
+ const solved=new Set(attempts.filter(a=>a.correct&&!a.hint).map(a=>a.id)).size;
+ $('progress').innerHTML='<p><strong>'+solved+'</strong> вправ розв’язано без підказок · '+attempts.length+' спроб</p><p>За часом: '+s.timeWins+' перемог / '+s.timeLosses+' поразок</p>';
+ $('openings').innerHTML=s.opening.length?s.opening.slice(0,20).map(a=>bar(color(a.key.split(' | ')[0])+': '+a.key.split(' | ')[1],100*a.points/a.n,a.n+' партій')).join(''):'<p class="empty">Поки немає імпортованих партій.</p>';
+}
+function bar(label,p,n){return '<div class="bar-row"><div class="bar-head"><span>'+esc(label)+' <small class="muted">· '+esc(n)+'</small></span><strong>'+pct(p)+'</strong></div><div class="bar '+(p<45?'bad':'')+'"><i style="width:'+Math.max(0,Math.min(100,p))+'%"></i></div></div>'}
+function renderGames(){
+ const q=$('search').value.trim().toLowerCase(),r=$('filter-result').value,c=$('filter-color').value;
+ const list=sortedGames().filter(g=>(!q||[g.opponent,g.opening,g.date,g.eco].join(' ').toLowerCase().includes(q))&&(!r||g.result===r)&&(!c||g.color===c));
+ $('game-list').innerHTML=list.length?'<div class="table-scroll"><table><thead><tr><th>Суперник / дебют</th><th>Дата</th><th>Колір</th><th>Результат</th><th>Аналіз</th></tr></thead><tbody>'+list.map((g,i)=>'<tr><td><strong>'+esc(g.opponent)+'</strong><br><small class="muted">'+esc(g.opening)+'</small></td><td>'+esc(formatDate(g.date))+'</td><td>'+color(g.color)+'</td><td><span class="badge '+(g.result==='W'?'win':g.result==='L'?'loss':'')+'">'+result(g.result)+'</span></td><td><button class="game-action" data-i="'+i+'">'+(analyses[g.id]?'Переглянути':'Відкрити')+'</button></td></tr>').join('')+'</tbody></table></div>':'<p class="empty">Немає партій за вибраними умовами.</p>';
+ $('game-list').querySelectorAll('button').forEach(b=>b.onclick=()=>openGame(list[+b.dataset.i]));
+ $('batch').disabled=running||!games.length;
+}
+['search','filter-result','filter-color'].forEach(id=>$(id).addEventListener('input',renderGames));
+async function mergeGames(incoming){const unique=new Map(games.map(g=>[g.id,g]));let added=0;for(const g of incoming){if(!unique.has(g.id))added++;unique.set(g.id,g)}games=[...unique.values()];await set('games',games);return added}
+async function importText(raw,name){if(games.length&&games.some(g=>g.player.toLowerCase()!==name.toLowerCase()))throw Error('Ця база призначена для одного гравця. Для іншого профілю використайте окремий браузерний профіль.');const parsed=parsePGN(raw,name);if(!parsed.games.length)throw Error('Не знайдено завершених стандартних партій для '+name+'. '+(parsed.errors.length?'Помилки PGN: '+parsed.errors.length:''));username=name;await set('username',username);const added=await mergeGames(parsed.games);notice('Імпортовано '+parsed.games.length+' партій · нових '+added+' · помилок PGN '+parsed.errors.length);show('dashboard')}
+function nameFromInput(){const name=$('username').value.trim();if(!name)throw Error('Вкажіть нікнейм Lichess');return name}
+$('import').onclick=async()=>{try{const f=$('pgn-file').files[0];if(!f)throw Error('Оберіть PGN файл');await importText(await f.text(),nameFromInput())}catch(e){notice(e.message,true)}};
+$('sync').onclick=async()=>{const b=$('sync');b.disabled=true;try{const name=nameFromInput();notice('Завантаження завершених партій з Lichess…');const response=await fetch('https://lichess.org/api/games/user/'+encodeURIComponent(name)+'?max=200&clocks=true&evals=true&opening=true&finished=true',{headers:{Accept:'application/x-chess-pgn'}});if(!response.ok)throw Error('Lichess: HTTP '+response.status);await importText(await response.text(),name)}catch(e){notice('Синхронізація не вдалася. '+e.message+'. Використайте PGN.',true)}finally{b.disabled=false}};
+$('backup').onclick=()=>{const blob=new Blob([JSON.stringify({version:1,username,games,analyses,attempts})],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='myChess-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};
+$('restore').onclick=async()=>{try{if(running)throw Error('Зупиніть аналіз перед відновленням');const file=$('restore-file').files[0];if(!file)throw Error('Оберіть JSON');const data=JSON.parse(await file.text());if(data.version!==1||!Array.isArray(data.games)||!Array.isArray(data.attempts)||!data.analyses||typeof data.analyses!=='object')throw Error('Невідомий формат');const validated=[];for(const g of data.games){const p=parsePGN(g.pgn,g.player||data.username||'');if(p.games.length!==1||p.games[0].id!==g.id)throw Error('Неправильна партія у копії');validated.push(p.games[0])}if(games.length&&validated.some(g=>g.player.toLowerCase()!==games[0].player.toLowerCase()))throw Error('Резервна копія іншого гравця');if(validated.some(g=>g.player.toLowerCase()!==validated[0].player.toLowerCase()))throw Error('Резервна копія містить різних гравців');await mergeGames(validated);const ids=new Set(games.map(g=>g.id));for(const [id,a] of Object.entries(data.analyses)){if(ids.has(id)&&Array.isArray(a.evals)&&Array.isArray(a.errors))analyses[id]=a}attempts=[...new Map([...attempts,...data.attempts].filter(x=>x&&typeof x.id==='string'&&typeof x.time==='number').map(x=>[x.id+':'+x.time,x])).values()];username=data.username||username;$('username').value=username;await Promise.all([set('analyses',analyses),set('attempts',attempts),set('username',username)]);exercise=null;notice('Резервну копію об’єднано з локальними даними');show('dashboard')}catch(e){notice(e.message,true)}};
+function boardRender(el,fen,flip,{interactive=false,selection=null,legal=[],callback=null}={}){
+ const ch=new Chess(fen),ranks=flip==='w'?[8,7,6,5,4,3,2,1]:[1,2,3,4,5,6,7,8],files=flip==='w'?'abcdefgh':'hgfedcba';
+ el.replaceChildren();for(const rank of ranks)for(const file of files){const sq=file+rank,p=ch.get(sq),b=document.createElement(interactive?'button':'div');b.className='square '+((file.charCodeAt(0)-97+rank)%2===1?'dark':'light')+(selection===sq?' selected':'')+(legal.includes(sq)?' legal':'');if(interactive){b.type='button';b.setAttribute('aria-label',sq+(p?' '+p.color+' '+p.type:''));b.onclick=()=>callback(sq)}if(p){const span=document.createElement('span');span.className='piece '+(p.color==='w'?'white':'black');span.textContent=glyph[p.type];b.append(span)}if(rank===ranks.at(-1)||file===files[0]){const label=document.createElement('span');label.className='coord';label.textContent=(file===files[0]?rank:'')+(rank===ranks.at(-1)?file:'');b.append(label)}el.append(b)}
+}
+function openGame(g){active=g;cursor=0;orientation=g.color;show('analysis')}
+const emptyFen=new Chess().fen();
+function renderAnalysis(){
+ const g=active,a=g&&analyses[g.id],fen=g?(cursor===0?g.moves[0].before:g.moves[cursor-1].after):emptyFen;
+ boardRender($('analysis-board'),fen,orientation);
+ $('game-title').textContent=g?g.white+' — '+g.black+' · '+result(g.result)+' · '+g.date:'Оберіть партію в архіві.';
+ $('ply-label').textContent=cursor+' / '+(g?.moves.length||0);$('run-analysis').disabled=!g||running||checking;$('stop-analysis').disabled=!running;
+ ['first','prev'].forEach(id=>$(id).disabled=!g||cursor===0);['last','next'].forEach(id=>$(id).disabled=!g||cursor===g.moves.length);
+ $('move-list').innerHTML=g?g.moves.map((m,i)=>'<button class="'+(cursor===i+1?'current ':'')+(a?.errors?.some(e=>e.ply===i&&e.loss>=100)?'error':'')+'" data-ply="'+(i+1)+'">'+(i%2===0?Math.floor(i/2+1)+'. ':'… ')+esc(m.san)+'</button>').join(''):'<p class="empty">Немає партії</p>';
+ $('move-list').querySelectorAll('button').forEach(b=>b.onclick=()=>{cursor=+b.dataset.ply;renderAnalysis()});
+ const ev=a?.evals?.[cursor],fenAt=i=>i===0?g.moves[0].before:g.moves[i-1].after;
+ $('evaluation').textContent=ev?(ev.type==='mate'?'Мат '+(pov(ev,fen,'w')>0?'білих':'чорних'):(pov(ev,fen,'w')/100).toFixed(2)+' (за білих)'):'—';
+ if(!a)chart($('eval-chart'),[],{baseline:0,axis:'Ходи'});
+ // chart arrays are passed directly; capped centipawn values.
+ if(a)chart($('eval-chart'),a.evals.map((e,i)=>Math.max(-1500,Math.min(1500,pov(e,fenAt(i),'w')))),{baseline:0,axis:'Півходи'});
+ const error=a?.errors?.find(e=>e.ply===cursor-1);
+ $('move-feedback').innerHTML=error?'<div class="feedback '+(error.loss>=100?'bad':'')+'"><strong>'+esc(error.category)+'</strong><br>'+esc(error.loss>=100000?'Втрата матової оцінки':'Втрата оцінки: '+Math.round(error.loss)+' cp')+'<br>Рекомендація UCI: '+esc(error.best||'—')+'<br><small>'+esc(error.pv?.slice(0,6).join(' ')||'')+'</small></div>':a?'<p class="muted">Позиція оцінена на глибині '+a.depth+'. Графік обмежено ±1500 cp.</p>':'<p class="muted">Запустіть аналіз, щоб отримати оцінки й помилки.</p>';
+ $('train-here').hidden=!(error&&error.loss>=100&&error.best&&error.best!==g.moves[error.ply].uci);
+ $('train-here').onclick=()=>{const e=findExercises(games,analyses).find(e=>e.gameId===g.id&&e.ply===cursor-1);if(e){loadExercise(e);show('training')}};
+}
+$('first').onclick=()=>{cursor=0;renderAnalysis()};$('prev').onclick=()=>{cursor=Math.max(0,cursor-1);renderAnalysis()};$('next').onclick=()=>{cursor=Math.min(active?.moves.length||0,cursor+1);renderAnalysis()};$('last').onclick=()=>{cursor=active?.moves.length||0;renderAnalysis()};$('flip').onclick=()=>{orientation=orientation==='w'?'b':'w';renderAnalysis()};
+async function evaluatePosition(fen,depth){const ch=new Chess(fen);if(ch.isCheckmate())return {type:'mate',value:0,best:null,pv:[],depth};if(ch.isDraw())return {type:'cp',value:0,best:null,pv:[],depth};return engine.evaluate(fen,depth)}
+async function runGames(queue){
+ if(running||checking||!queue.length)return;running=true;cancelled=false;renderAnalysis();renderGames();let done=0;
+ try{
+  for(const g of queue){if(cancelled)break;active=g;cursor=0;orientation=g.color;show('analysis');const depth=+$('depth').value,evals=[],errors=[];const total=g.moves.length+1;
+   $('analysis-progress').max=total;$('analysis-progress').value=0;
+   for(let i=0;i<total;i++){if(cancelled)throw Error('Аналіз зупинено');$('analysis-status').textContent='Партія '+(done+1)+'/'+queue.length+' · позиція '+(i+1)+'/'+total;
+     const fen=i===0?g.moves[0].before:g.moves[i-1].after;evals.push(await evaluatePosition(fen,depth));$('analysis-progress').value=i+1;
+   }
+   g.moves.forEach((m,i)=>{if(m.before.split(' ')[1]===g.color)errors.push({ply:i,...analyzeMove(evals[i],evals[i+1],m,g.color)})});
+   analyses[g.id]={depth,evals,errors,at:Date.now(),engine:'Stockfish 17.1 Lite Single'};await set('analyses',analyses);done++;renderAnalysis();
+  }
+  notice('Завершено аналіз '+done+' партій. Тренажер оновлено.');$('analysis-status').textContent='Готово';
+ }catch(e){notice(e.message, !cancelled);$('analysis-status').textContent=cancelled?'Зупинено. Завершені партії збережені.':'Помилка аналізу'}
+ finally{running=false;engine.stop();renderGames();if(page==='analysis')renderAnalysis();if(page==='dashboard')dashboard()}
+}
+$('run-analysis').onclick=()=>runGames(active?[active]:[]);$('batch').onclick=()=>runGames(sortedGames().filter(g=>!analyses[g.id]).slice(0,5));$('stop-analysis').onclick=()=>{cancelled=true;engine.stop()};
+function chooseExercise(){
+ const all=findExercises(games,analyses),lastBy=new Map();for(const a of attempts)lastBy.set(a.id,a);
+ const order=[...all].sort((a,b)=>{const aa=lastBy.get(a.id),bb=lastBy.get(b.id);return Number(!!aa?.correct&&!aa.hint)-Number(!!bb?.correct&&!bb.hint)+(aa&&bb&&Boolean(aa.correct&&!aa.hint)===Boolean(bb.correct&&!bb.hint)?(aa.time-bb.time)/1e14:0)||b.loss-a.loss});
+ const e=order.find(x=>x.id!==exercise?.id)||order[0];if(e)loadExercise(e);else{exercise=null;trainingBoard=new Chess();renderTraining()}
+}
+function loadExercise(e){exercise=e;trainingBoard=new Chess(e.fen);selected=null;answered=false;hintUsed=false;lastAttempt=null;$('exercise-feedback').textContent='';renderTraining()}
+function renderTraining(){
+ const all=findExercises(games,analyses);$('exercise-total').textContent=all.length+' вправ із ваших партій';$('next-exercise').disabled=!all.length||checking||running;
+ if(!trainingBoard)trainingBoard=new Chess();
+ const legal=selected?trainingBoard.moves({square:selected,verbose:true}).map(m=>m.to):[];
+ boardRender($('training-board'),trainingBoard.fen(),exercise?.color||'w',{interactive:!!exercise&&!answered&&!checking&&!running,selection:selected,legal,callback:trainingClick});
+ $('turn').textContent=exercise?(color(trainingBoard.turn())+' ходять'):'';
+ $('exercise-title').textContent=exercise?'Знайдіть найкращий хід':'Немає вправ';
+ $('exercise-info').textContent=exercise?'Партія проти '+exercise.opponent+' · хід '+(Math.floor(exercise.ply/2)+1)+'. Помилка з вашої партії.':'Спочатку запустіть аналіз хоча б однієї партії.';
+ ['hint','reveal','retry'].forEach(id=>$(id).disabled=!exercise||checking||running||(id!=='retry'&&answered));
+ $('attempts').innerHTML=attempts.slice(-8).reverse().map(a=>'<div class="bar-row"><span class="badge '+(a.correct?'win':'loss')+'">'+(a.correct?'Правильно':'Не знайдено')+'</span> '+esc(a.move||'Рішення відкрито')+(a.hint?' · з підказкою':'')+'</div>').join('')||'<p class="muted">Ще немає спроб</p>';
+}
+async function record(correct,move){attempts.push({id:exercise.id,time:Date.now(),correct,move,hint:hintUsed});await set('attempts',attempts)}
+async function trainingClick(sq){
+ if(!exercise||answered||checking||running)return;
+ const p=trainingBoard.get(sq);
+ if(!selected||p?.color===trainingBoard.turn()){selected=p?.color===trainingBoard.turn()?sq:null;renderTraining();return}
+ const moves=trainingBoard.moves({square:selected,verbose:true}).filter(m=>m.to===sq);
+ if(!moves.length){selected=null;renderTraining();return}
+ let m=moves[0];if(moves.length>1){const promotion=window.prompt('Перетворення пішака: q, r, b, n','q');m=moves.find(m=>m.promotion===promotion)||moves.find(m=>m.promotion==='q')||m}
+ const uci=m.from+m.to+(m.promotion||'');selected=null;checking=true;renderTraining();
+ try{
+  const e=exercise,ref=analyses[e.gameId],original=new Chess(e.fen),target=uciMove(original,e.best),candidate=new Chess(e.fen);uciMove(candidate,uci);
+  let correct=uci===e.best;
+  if(!correct){const evaluated=await evaluatePosition(candidate.fen(),ref.depth),refVal=pov(ref.evals[e.ply],e.fen,e.color),candidateVal=pov(evaluated,candidate.fen(),e.color);correct=refVal-candidateVal<=50}
+  if(correct){trainingBoard=candidate;answered=true}
+  $('exercise-feedback').innerHTML='<div class="feedback '+(correct?'':'bad')+'">'+(correct?'Правильно! '+esc(m.san):'Вибраний хід поступається рекомендованому. Спробуйте ще раз.')+'</div>';
+  await record(correct,m.san);lastAttempt=correct;
+ }catch(err){$('exercise-feedback').textContent='Не вдалося перевірити хід: '+err.message}
+ finally{checking=false;engine.stop();renderTraining()}
+}
+$('next-exercise').onclick=chooseExercise;$('retry').onclick=()=>loadExercise(exercise);
+$('hint').onclick=()=>{hintUsed=true;const c=new Chess(exercise.fen);const m=uciMove(c,exercise.best);$('exercise-feedback').innerHTML='<div class="feedback">Підказка: зверніть увагу на фігуру на полі '+esc(m.from)+'.</div>'};
+$('reveal').onclick=async()=>{hintUsed=true;const c=new Chess(exercise.fen),m=uciMove(c,exercise.best);trainingBoard=c;answered=true;checking=true;renderTraining();try{await record(false,m.san);$('exercise-feedback').innerHTML='<div class="feedback">Основне рішення: <strong>'+esc(m.san)+'</strong>.<br>Продовження UCI: '+esc(exercise.pv?.slice(0,6).join(' ')||'')+'</div>'}catch(e){notice('Не вдалося зберегти спробу: '+e.message,true)}finally{checking=false;renderTraining()}};
+window.addEventListener('resize',()=>{if(page==='dashboard')dashboard();else if(page==='analysis')renderAnalysis()});
+(async()=>{try{[games,analyses,attempts,username]=await Promise.all([get('games',[]),get('analyses',{}),get('attempts',[]),get('username','')]);$('username').value=username;dashboard();renderGames();renderAnalysis();if(page==='training')chooseExercise();else renderTraining()}catch(e){notice('Помилка локального сховища: '+e.message,true)}})();
