@@ -10,7 +10,7 @@ const formatDate=s=>s||'—';
 const engine=new Engine();
 let games=[], analyses={}, attempts=[], username='', active=null, cursor=0, orientation='w', running=false, cancelled=false, exercise=null, trainingBoard=null, selected=null, answered=false, hintUsed=false, checking=false, page='dashboard';
 let lastAttempt=null;
-const glyph={p:'♟',r:'♜',n:'♞',b:'♝',q:'♛',k:'♚'};
+const pieceName={p:'пішак',r:'тура',n:'кінь',b:'слон',q:'ферзь',k:'король'};
 function notice(msg,error=false){$('notice').textContent=msg;$('notice').className=error?'error':''}
 function sortedGames(){return [...games].sort((a,b)=>(b.date+b.time).localeCompare(a.date+a.time))}
 function show(which){page=which;document.querySelectorAll('.page').forEach(s=>s.hidden=s.id!==which);document.querySelectorAll('[data-page]').forEach(b=>b.classList.toggle('active',b.dataset.page===which));if(which==='dashboard')dashboard();if(which==='games')renderGames();if(which==='analysis')renderAnalysis();if(which==='training'){if(!exercise)chooseExercise();else renderTraining()}}
@@ -57,7 +57,17 @@ $('backup').onclick=()=>{const blob=new Blob([JSON.stringify({version:1,username
 $('restore').onclick=async()=>{try{if(running)throw Error('Зупиніть аналіз перед відновленням');const file=$('restore-file').files[0];if(!file)throw Error('Оберіть JSON');const data=JSON.parse(await file.text());if(data.version!==1||!Array.isArray(data.games)||!Array.isArray(data.attempts)||!data.analyses||typeof data.analyses!=='object')throw Error('Невідомий формат');const validated=[];for(const g of data.games){const p=parsePGN(g.pgn,g.player||data.username||'');if(p.games.length!==1||p.games[0].id!==g.id)throw Error('Неправильна партія у копії');validated.push(p.games[0])}if(games.length&&validated.some(g=>g.player.toLowerCase()!==games[0].player.toLowerCase()))throw Error('Резервна копія іншого гравця');if(validated.some(g=>g.player.toLowerCase()!==validated[0].player.toLowerCase()))throw Error('Резервна копія містить різних гравців');await mergeGames(validated);const ids=new Set(games.map(g=>g.id));for(const [id,a] of Object.entries(data.analyses)){if(ids.has(id)&&Array.isArray(a.evals)&&Array.isArray(a.errors))analyses[id]=a}attempts=[...new Map([...attempts,...data.attempts].filter(x=>x&&typeof x.id==='string'&&typeof x.time==='number').map(x=>[x.id+':'+x.time,x])).values()];username=data.username||username;$('username').value=username;await Promise.all([set('analyses',analyses),set('attempts',attempts),set('username',username)]);exercise=null;notice('Резервну копію об’єднано з локальними даними');show('dashboard')}catch(e){notice(e.message,true)}};
 function boardRender(el,fen,flip,{interactive=false,selection=null,legal=[],callback=null}={}){
  const ch=new Chess(fen),ranks=flip==='w'?[8,7,6,5,4,3,2,1]:[1,2,3,4,5,6,7,8],files=flip==='w'?'abcdefgh':'hgfedcba';
- el.replaceChildren();for(const rank of ranks)for(const file of files){const sq=file+rank,p=ch.get(sq),b=document.createElement(interactive?'button':'div');b.className='square '+((file.charCodeAt(0)-97+rank)%2===1?'dark':'light')+(selection===sq?' selected':'')+(legal.includes(sq)?' legal':'');if(interactive){b.type='button';b.setAttribute('aria-label',sq+(p?' '+p.color+' '+p.type:''));b.onclick=()=>callback(sq)}if(p){const span=document.createElement('span');span.className='piece '+(p.color==='w'?'white':'black');span.textContent=glyph[p.type];b.append(span)}if(rank===ranks.at(-1)||file===files[0]){const label=document.createElement('span');label.className='coord';label.textContent=(file===files[0]?rank:'')+(rank===ranks.at(-1)?file:'');b.append(label)}el.append(b)}
+ el.replaceChildren();
+ for(const rank of ranks)for(const file of files){
+  const sq=file+rank,p=ch.get(sq),b=document.createElement(interactive?'button':'div');
+  b.className='square '+((file.charCodeAt(0)-97+rank)%2===1?'dark':'light')+(selection===sq?' selected':'')+(legal.includes(sq)?' legal':'');
+  b.dataset.square=sq;
+  if(interactive){b.type='button';b.setAttribute('aria-label',sq+(p?' '+(p.color==='w'?'білий ':'чорний ')+pieceName[p.type]:''));b.onclick=()=>callback(sq)}
+  if(p){const img=document.createElement('img');img.className='piece';img.src=new URL('./pieces/'+p.color+p.type.toUpperCase()+'.png',import.meta.url).href;img.alt='';img.draggable=false;img.width=256;img.height=256;b.append(img)}
+  if(file===files[0]){const label=document.createElement('span');label.className='coord rank';label.textContent=rank;b.append(label)}
+  if(rank===ranks.at(-1)){const label=document.createElement('span');label.className='coord file';label.textContent=file;b.append(label)}
+  el.append(b);
+ }
 }
 function openGame(g){active=g;cursor=0;orientation=g.color;show('analysis')}
 const emptyFen=new Chess().fen();

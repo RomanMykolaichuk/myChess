@@ -1,0 +1,9 @@
+Chess piece artwork by Cburnett (Colin M. L. Burnett).
+Original: https://commons.wikimedia.org/wiki/Category:SVG_chess_pieces
+Artist: https://commons.wikimedia.org/wiki/User:Cburnett
+Individual source files: Chess_{k,q,r,b,n,p}{l,d}t45.svg.
+License: CC BY-SA 3.0, https://creativecommons.org/licenses/by-sa/3.0/
+Source vector shapes obtained from chessboard-element 1.2.0
+(https://github.com/justinfagnani/chessboard-element, lib/wikipedia-pieces-svg.js).
+Changes: converted the artwork to transparent 256 × 256 PNG, without redesign.
+These PNG assets are distributed under CC BY-SA 3.0.
